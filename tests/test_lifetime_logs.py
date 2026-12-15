@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 import sqlite3
@@ -203,7 +204,7 @@ class LifetimeLogsTests(unittest.IsolatedAsyncioTestCase):
             ["proxy.example.com:9000:customer:password123"],
         )
 
-        with sqlite3.connect(self.db_path) as connection:
+        with closing(sqlite3.connect(self.db_path)) as connection:
             row = connection.execute(
                 """
                 SELECT username, password, proxy_text, working, last_error
@@ -237,7 +238,7 @@ class LifetimeLogsTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((kept, removed), (0, 0))
         self.assertEqual(self.store.count(), 1)
-        with sqlite3.connect(self.db_path) as connection:
+        with closing(sqlite3.connect(self.db_path)) as connection:
             status = connection.execute(
                 "SELECT working, last_checked FROM lifetime_proxies"
             ).fetchone()

@@ -11,10 +11,11 @@ Anything unparseable is silently ignored.
 """
 from __future__ import annotations
 
+import bisect
 import ipaddress
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Iterable
 
 _SCHEMES = ("socks5h", "socks5", "socks4a", "socks4", "https", "http")
@@ -138,10 +139,15 @@ def parse_proxies(text: str) -> list[ParsedProxy]:
         return []
 
     found: list[ParsedProxy] = []
+    # Spans are kept sorted by start offset so overlap checks are O(log n).
+    # The previous linear scan was O(n^2) and made 20k-line files crawl.
     consumed: list[tuple[int, int]] = []
 
     def overlaps(start: int, end: int) -> bool:
-        return any(s < end and start < e for s, e in consumed)
+        index = bisect.bisect_left(consumed, (start, -1))
+        if index > 0 and consumed[index - 1][1] > start:
+            return True
+        return index < len(consumed) and consumed[index][0] < end
 
     # 1) Try JSON anywhere in the blob (whole thing, or embedded objects).
     for candidate in _json_candidates(text):
@@ -171,7 +177,7 @@ def parse_proxies(text: str) -> list[ParsedProxy]:
                     raw=m.group(0),
                 )
             )
-            consumed.append((m.start(), m.end()))
+            bisect.insort(consumed, (m.start(), m.end()))
 
     # De-dup preserving order.
     seen: set[str] = set()

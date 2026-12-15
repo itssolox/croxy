@@ -1,6 +1,7 @@
 """Build the Telegram result messages from check results."""
 from __future__ import annotations
 
+from collections import Counter
 from html import escape
 
 from checker import CheckResult
@@ -12,6 +13,11 @@ def _flag(cc: str | None) -> str:
     if not cc or len(cc) != 2 or not cc.isalpha():
         return ""
     return "".join(chr(ord(c.upper()) + _FLAG_OFFSET) for c in cc)
+
+
+def flag_emoji(cc: str | None) -> str:
+    """Public helper for country-code flags (used by the live dashboard)."""
+    return _flag(cc)
 
 
 def _ping_badge(ms: int | None) -> str:
@@ -46,35 +52,124 @@ _CATEGORY_TITLES = {
 }
 
 
-def build_summary(total: int, working: list[CheckResult], elapsed: float) -> str:
+def build_summary(
+    total: int,
+    working: list[CheckResult],
+    elapsed: float,
+    *,
+    stopped: bool = False,
+    extracted: int | None = None,
+) -> str:
+    """Completion dashboard with protocol / type / geography breakdowns."""
+    extracted = total if extracted is None else extracted
     dead = total - len(working)
     rate = (len(working) / total * 100) if total else 0
-    fastest = working[0].latency_ms if working else None
+    speed = (total / elapsed) if elapsed > 0 else 0
     lines = [
-        "✨ <b>PROXY CHECK COMPLETE</b>",
+        "⏹ <b>CHECK STOPPED — PARTIAL RESULTS</b>"
+        if stopped
+        else "✨ <b>PROXY CHECK COMPLETE</b>",
         "━━━━━━━━━━━━━━━━━━",
-        f"📦 Extracted: <b>{total}</b>",
-        f"✅ Live: <b>{len(working)}</b>   ❌ Dead: <b>{dead}</b>",
-        f"📊 Success rate: <b>{rate:.1f}%</b>",
+        f"📥 Extracted: <b>{extracted:,}</b>   🔎 Checked: <b>{total:,}</b>",
+        f"✅ Live: <b>{len(working):,}</b>   ❌ Dead: <b>{dead:,}</b>",
+        f"📈 Success rate: <b>{rate:.1f}%</b>",
     ]
-    if fastest is not None:
-        lines.append(f"⚡ Fastest: <b>{fastest}ms</b>")
-    lines.append(f"⏱ Time: <b>{elapsed:.1f}s</b>")
+    if elapsed > 0:
+        lines.append(f"🚀 Average speed: <b>{speed:,.0f}/s</b>   ⏱ <b>{elapsed:.1f}s</b>")
+    if stopped:
+        lines.append("⚠️ Stopped early — results are partial.")
+
+    if working:
+        protocols = Counter(
+            result.protocol.value for result in working if result.protocol
+        )
+        residential = sum(1 for result in working if result.is_residential)
+        datacenter = sum(1 for result in working if result.is_datacenter)
+        rotating = sum(1 for result in working if result.is_rotating)
+        countries = {
+            result.country_code.upper()
+            for result in working
+            if result.country_code
+        }
+        latencies = [
+            result.latency_ms
+            for result in working
+            if result.latency_ms is not None
+        ]
+        fastest = working[0]
+        lines.extend(
+            [
+                "━━━━━━━━━━━━━━━━━━",
+                f"🌐 HTTP <b>{protocols['http']:,}</b>   "
+                f"🧦 SOCKS5 <b>{protocols['socks5']:,}</b>   "
+                f"🧦 SOCKS4 <b>{protocols['socks4']:,}</b>",
+                f"🏠 Residential <b>{residential:,}</b>   "
+                f"🏢 Datacenter <b>{datacenter:,}</b>   "
+                f"🔄 Rotating <b>{rotating:,}</b>",
+                f"🌍 Countries: <b>{len(countries)}</b>"
+                + (
+                    f"   ⚡ Avg ping: <b>{sum(latencies) // len(latencies)}ms</b>"
+                    if latencies
+                    else ""
+                ),
+            ]
+        )
+        if fastest.latency_ms is not None:
+            flag = _flag(fastest.country_code)
+            where = " ".join(
+                part for part in (flag, fastest.country) if part
+            )
+            lines.append(
+                f"🏆 Fastest: <b>{fastest.latency_ms}ms</b>"
+                + (f"  {escape(where)}" if where else "")
+            )
     return "\n".join(lines)
 
 
 def build_category_message(
-    category: str, items: list[CheckResult], top_n: int = 10
+    category: str,
+    items: list[CheckResult],
+    top_n: int = 10,
+    offset: int = 0,
 ) -> str:
     """Build one latency-ranked category view for an inline result button."""
     title = _CATEGORY_TITLES.get(category, category.upper())
-    shown = items[:top_n]
+    offset = max(0, min(offset, max(0, len(items) - 1))) if items else 0
+    shown = items[offset : offset + top_n]
     header = f"{title}  —  <b>{len(items)}</b> live"
     if not shown:
         return (
             f"{header}\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "No live proxies were found in this category."
+        )
+    start = offset + 1
+    end = offset + len(shown)
+    if offset == 0:
+        intro = f"<b>Top {len(shown)} by ping</b>"
+    else:
+        intro = f"<b>Showing {start:,}–{end:,} by ping</b>"
+    body = "\n".join(
+        _fmt_result(result, offset + index + 1)
+        for index, result in enumerate(shown)
+    )
+    return (
+        f"{header}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"{intro}\n\n"
+        f"{body}"
+    )
+
+
+def build_fastest_message(items: list[CheckResult], top_n: int = 10) -> str:
+    """Overall fastest working proxies across every category."""
+    shown = items[:top_n]
+    header = f"⚡ FASTEST OVERALL  —  <b>{len(items)}</b> live"
+    if not shown:
+        return (
+            f"{header}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "No live proxies were found."
         )
     body = "\n".join(_fmt_result(r, i + 1) for i, r in enumerate(shown))
     return (

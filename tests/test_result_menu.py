@@ -280,6 +280,38 @@ class ResultMenuTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(admin_query.edits)
 
+    async def test_category_pagination_and_fastest_view(self):
+        session_id = handlers._store_result_session(
+            owner_id=42,
+            summary="summary",
+            groups=self.groups,
+            working=self.results,
+        )
+
+        page_query = FakeQuery(f"res:{session_id}:http:10", 42, 500)
+        await handlers.handle_result_callback(
+            SimpleNamespace(callback_query=page_query), self.context
+        )
+        page_text = page_query.edits[0][0]
+        self.assertIn("Showing 11–12 by ping", page_text)
+        self.assertIn("192.0.2.11", page_text)
+        self.assertIn("192.0.2.12", page_text)
+        self.assertNotIn("192.0.2.9", page_text)
+        navigation = page_query.edits[0][1]["reply_markup"]
+        callbacks = {
+            button.callback_data
+            for row in navigation.inline_keyboard
+            for button in row
+        }
+        self.assertIn(f"res:{session_id}:http:0", callbacks)
+
+        fastest_query = FakeQuery(f"res:{session_id}:fastest", 42, 500)
+        await handlers.handle_result_callback(
+            SimpleNamespace(callback_query=fastest_query), self.context
+        )
+        self.assertIn("FASTEST OVERALL", fastest_query.edits[0][0])
+        self.assertIn("192.0.2.1", fastest_query.edits[0][0])
+
     async def test_export_sends_every_live_proxy_to_current_chat(self):
         session_id = handlers._store_result_session(
             owner_id=None,

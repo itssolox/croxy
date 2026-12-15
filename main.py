@@ -63,6 +63,9 @@ def build_application() -> Application:
     app.add_handler(
         CallbackQueryHandler(handlers.handle_result_callback, pattern=r"^res:")
     )
+    app.add_handler(
+        CallbackQueryHandler(handlers.handle_check_callback, pattern=r"^chk:")
+    )
     # Text or document messages → proxy checker
     app.add_handler(
         MessageHandler(

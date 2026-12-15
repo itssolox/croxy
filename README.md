@@ -10,14 +10,24 @@ them, then forwards the live ones to your group and to the admin.
   `user:pass@ip:port`, `scheme://…` (http/https/socks4/socks5), JSON objects &
   arrays, and proxies buried in arbitrary text or uploaded files.
 - **Advanced async checker** — fully concurrent, **no cooldown, no limits**.
-  - Detects the *real* protocol (HTTP / SOCKS4 / SOCKS5) by trying each.
+  - Detects the *real* protocol (HTTP / SOCKS4 / SOCKS5) with a **staggered
+    protocol race**; the first working attempt wins and the rest are cancelled.
+  - **TCP fast-probe**: unreachable hosts are pruned in one short timeout
+    instead of burning every protocol timeout.
   - Measures **ping (latency)** per proxy.
   - Classifies **residential vs datacenter** (via ISP hosting flag).
-  - Detects **rotating** proxies (exit IP changes across requests).
+  - Detects **rotating** proxies (exit IP sampled twice, in parallel).
   - Reads country / city / ISP for each live proxy.
+  - **Automatic dead-proxy recheck** — every proxy that failed the first pass is
+    checked again with a more generous timeout (and a spare judge endpoint)
+    before results are shown, so transient hiccups are not reported as dead.
+- **Live dashboard UI** — a single message streams progress bar, %, live/dead
+  counts, success rate, speed, ETA, protocol/type/country breakdowns, fastest
+  proxy so far, and a feed of fresh winners. It has a **⏹ Stop button** and
+  keeps partial results if you stop early.
 - **Grouped, ranked results** — separate sections for SOCKS5, SOCKS4, HTTP,
-  residential, datacenter, and rotating; **fastest ping first**; top proxies
-  highlighted; full `.txt` export attached.
+  residential, datacenter, and rotating; **fastest ping first**; paginated
+  category views (Prev/Next), a fastest-overall view, and full `.txt` export.
 - **Restart-safe result menus** — recent inline-button sessions are kept in
   Render Postgres for 30 minutes, so a web-service restart does not break them.
 - **Auto-forwarding** — live proxies pushed to your group and admin DM.
@@ -63,20 +73,34 @@ All config is via environment variables (see `.env.example`):
 | `RENDER_EXTERNAL_URL` | ⚠️ | — | your public Render URL; enables self-ping |
 | `PORT` | auto | `10000` | health server port (Render sets it) |
 | `KEEPALIVE_INTERVAL` | | `480` | seconds between self-pings |
-| `MAX_CONCURRENCY` | | `300` | max simultaneous checks |
-| `BATCH_CONCURRENCY` | | `150` | max slots one user batch can use |
-| `CHECK_TIMEOUT` | | `7` | total budget for each protocol attempt (s) |
-| `CONNECT_TIMEOUT` | | `3` | connection/handshake timeout (s) |
-| `READ_TIMEOUT` | | `4` | stalled response-read timeout (s) |
+| `MAX_CONCURRENCY` | | `500` | max simultaneous checks |
+| `BATCH_CONCURRENCY` | | `250` | max slots one user batch can use |
+| `CHECK_TIMEOUT` | | `12` | total budget for each protocol attempt (s) |
+| `CONNECT_TIMEOUT` | | `5` | connection/handshake timeout (s) |
+| `READ_TIMEOUT` | | `7` | stalled response-read timeout (s) |
 | `ROTATION_TIMEOUT` | | `3` | second IP-echo request timeout (s) |
 | `TOP_N` | | `10` | top proxies shown per category |
+| `TCP_PROBE_ENABLED` | | `true` | prune unreachable hosts with a cheap TCP probe |
+| `PROBE_TIMEOUT` | | `3.0` | TCP reachability timeout (s) |
+| `PROTOCOL_STAGGER` | | `2.0` | race delay before trying the next protocol (s) |
+| `PROGRESS_INTERVAL` | | `2.0` | live dashboard refresh interval (s) |
+| `RECHECK_ATTEMPTS` | | `1` | extra passes over failed proxies before results (0 disables) |
+| `RECHECK_TIMEOUT` | | `15` | total budget for each recheck attempt (s) |
+| `RECHECK_CONNECT_TIMEOUT` | | `8` | recheck connection/handshake timeout (s) |
+| `RECHECK_READ_TIMEOUT` | | `10` | recheck response-read timeout (s) |
+| `RECHECK_PROBE_TIMEOUT` | | `5.0` | recheck TCP reachability timeout (s) |
 
-The defaults are tuned for large batches on Render: up to 300 proxy checks can
-run together, but one batch can use at most 150 slots so other users can start
-immediately. Stalled connections fail quickly, and the lightweight rotation
-probe cannot delay a live result by more than three seconds. If your proxy list
-is known to contain unusually slow but valid servers, increase `CHECK_TIMEOUT`
-and `READ_TIMEOUT` rather than lowering `MAX_CONCURRENCY`.
+The defaults are tuned for large batches on Render: up to 500 proxy checks can
+run together, but one batch can use at most 250 slots so other users can start
+immediately. A full 20,000-proxy upload parses in well under a second, dead
+hosts are pruned by the TCP probe, and the remaining protocols race instead of
+waiting on each other. After the first pass, proxies still marked dead are
+rechecked once with longer `RECHECK_*` budgets while the dashboard shows the
+♻️ recheck phase — final results are only posted when that recheck finishes.
+If your proxy list is known to contain unusually slow but valid servers,
+increase `CHECK_TIMEOUT` / `RECHECK_TIMEOUT` and `READ_TIMEOUT` rather than
+lowering `MAX_CONCURRENCY`, and raise `RECHECK_ATTEMPTS` for a second recheck
+pass.
 
 ## Run locally
 
@@ -154,3 +178,16 @@ telegram-proxy-bot/
 ├── render.yaml     # Render blueprint
 └── requirements.txt
 ```
+
+Large uploads use a fixed worker pool (default 250 per batch, 500 globally),
+so 20,000+ proxies do not create one task per proxy. Multiple uploads share
+that global socket budget. Parsing runs off the event loop with an O(n log n)
+overlap scan, so huge lists never stall the bot. Telegram files up to 20 MB
+are accepted; larger files receive an explicit split-file message. The live
+dashboard refreshes about every two seconds with a progress bar, live/failed
+counts, success rate, speed, ETA, protocol/type/country breakdowns, the fastest
+proxy so far, and recent live winners. Pressing ⏹ Stop cancels in-flight
+checks and keeps partial results. Telegram progress requests run separately
+from checking and respect flood retry delays. Final category menus (with
+pagination), the fastest-overall view, and text exports remain available.
+"# croxy" 

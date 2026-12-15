@@ -35,19 +35,37 @@ services:
       - key: KEEPALIVE_INTERVAL
         value: "480"
       - key: MAX_CONCURRENCY
-        value: "300"
+        value: "500"
       - key: BATCH_CONCURRENCY
-        value: "150"
+        value: "250"
       - key: CHECK_TIMEOUT
-        value: "7"
+        value: "12"
       - key: CONNECT_TIMEOUT
-        value: "3"
+        value: "5"
       - key: READ_TIMEOUT
-        value: "4"
+        value: "7"
       - key: ROTATION_TIMEOUT
         value: "3"
       - key: TOP_N
         value: "10"
+      - key: TCP_PROBE_ENABLED
+        value: "true"
+      - key: PROBE_TIMEOUT
+        value: "3.0"
+      - key: PROTOCOL_STAGGER
+        value: "2.0"
+      - key: PROGRESS_INTERVAL
+        value: "2.0"
+      - key: RECHECK_ATTEMPTS
+        value: "1"
+      - key: RECHECK_TIMEOUT
+        value: "15"
+      - key: RECHECK_CONNECT_TIMEOUT
+        value: "8"
+      - key: RECHECK_READ_TIMEOUT
+        value: "10"
+      - key: RECHECK_PROBE_TIMEOUT
+        value: "5.0"
 
 databases:
   - name: proxy-checker-sessions

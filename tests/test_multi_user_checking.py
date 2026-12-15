@@ -47,7 +47,7 @@ class MultiUserCheckingTests(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         active_first = 0
 
-        async def fake_check_one(session, proxy):
+        async def fake_check_one(session, proxy, **kwargs):
             nonlocal active_first
             if proxy.host.startswith("10.0.0."):
                 active_first += 1

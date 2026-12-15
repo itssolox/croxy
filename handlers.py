@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter, deque
+from html import escape
 from dataclasses import dataclass
 import io
 import json
@@ -14,6 +16,7 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest, RetryAfter
 from telegram.ext import ContextTypes
 
 import admin
@@ -22,9 +25,11 @@ from checker import CheckResult, Protocol, check_all, group_and_rank
 from delivery import send_logs_album
 from formatting import (
     build_category_message,
+    build_fastest_message,
     build_forward_summary,
     build_summary,
     build_txt_export,
+    flag_emoji,
 )
 from parser import ParsedProxy, parse_proxies
 from lifetime_store import lifetime_store
@@ -58,6 +63,18 @@ class _ResultSession:
     groups: dict[str, list[CheckResult]]
     working: list[CheckResult]
     expires_at: float
+
+
+@dataclass
+class _CheckJob:
+    """A live check a user can stop from the progress message."""
+
+    event: asyncio.Event
+    owner_id: int
+    chat_id: int
+
+
+_active_check_jobs: dict[str, _CheckJob] = {}
 
 
 def _serialize_check_result(result: CheckResult) -> dict[str, Any]:
@@ -448,8 +465,9 @@ def _get_result_session(session_id: str) -> _ResultSession | None:
 def _result_menu_text(session: _ResultSession) -> str:
     return (
         f"{session.summary}\n\n"
-        "<b>Choose a category below.</b>\n"
-        "Each category shows its fastest 10 live proxies."
+        "🎛 <b>RESULT EXPLORER</b>\n"
+        "Pick a category to browse the fastest live proxies (paginated), "
+        "open ⚡ Fastest overall, or download the full list."
     )
 
 
@@ -477,6 +495,12 @@ def _result_menu_markup(
                     f"🔄 Rotating ({len(groups.get('rotating', []))})",
                     callback_data=f"res:{session_id}:rotating",
                 ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "⚡ Fastest overall",
+                    callback_data=f"res:{session_id}:fastest",
+                )
             ],
             [
                 InlineKeyboardButton(
@@ -525,21 +549,61 @@ def _more_categories_markup(
     )
 
 
-def _category_markup(session_id: str) -> InlineKeyboardMarkup:
+def _category_markup(
+    session_id: str,
+    category: str,
+    offset: int = 0,
+    total: int = 0,
+    page_size: int = 10,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    navigation: list[InlineKeyboardButton] = []
+    if offset > 0:
+        previous = max(0, offset - page_size)
+        navigation.append(
+            InlineKeyboardButton(
+                "⬅️ Prev",
+                callback_data=f"res:{session_id}:{category}:{previous}",
+            )
+        )
+    if offset + page_size < total:
+        following = offset + page_size
+        navigation.append(
+            InlineKeyboardButton(
+                "Next ➡️",
+                callback_data=f"res:{session_id}:{category}:{following}",
+            )
+        )
+    if navigation:
+        rows.append(navigation)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "⬅️ Back to results",
+                callback_data=f"res:{session_id}:menu",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "📄 Get all live proxies (.txt)",
+                callback_data=f"res:{session_id}:all",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def _stop_markup(cancel_token: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton(
-                    "⬅️ Back to results",
-                    callback_data=f"res:{session_id}:menu",
+                    "⏹ Stop checking",
+                    callback_data=f"chk:{cancel_token}",
                 )
-            ],
-            [
-                InlineKeyboardButton(
-                    "📄 Get all live proxies (.txt)",
-                    callback_data=f"res:{session_id}:all",
-                )
-            ],
+            ]
         ]
     )
 
@@ -652,14 +716,185 @@ async def _extract_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> s
     if msg.document:
         doc = msg.document
         # only try to read reasonably sized text-ish files
-        if doc.file_size and doc.file_size <= 5 * 1024 * 1024:
+        if doc.file_size is None or doc.file_size <= 20 * 1024 * 1024:
             try:
                 f = await doc.get_file()
                 data = await f.download_as_bytearray()
                 text += "\n" + data.decode("utf-8", errors="ignore")
-            except Exception:
-                pass
+            except Exception as exc:
+                raise ValueError("Could not download this file. Please try uploading it again.") from exc
+        else:
+            raise ValueError("Please split files larger than 20 MB before uploading.")
     return text
+
+
+class LiveProgress:
+    """Advanced live dashboard streamed into one Telegram message.
+
+    Shows a progress bar, ETA, throughput, protocol/type/country breakdowns,
+    the fastest proxy so far and a live feed of fresh winners. Edits are
+    throttled and RetryAfter-aware so Telegram flooding never slows checking.
+    """
+
+    _BAR_WIDTH = 12
+
+    def __init__(self, message, cancel_token: str | None = None):
+        self.message = message
+        self.cancel_token = cancel_token
+        self.started = time.perf_counter()
+        self.live = 0
+        self.protocols = Counter()
+        self.types = Counter()
+        self.countries = Counter()
+        self.recent = deque(maxlen=5)
+        self.fastest = deque(maxlen=3)
+        self.retry_at = 0.0
+        self._last_tick = self.started
+        self._last_done = 0
+        self._speed = 0.0
+        self.recheck_active = False
+        self.recheck_done = 0
+        self.recheck_total = 0
+        self.recheck_found = 0
+        self.recheck_attempt = 1
+        self.recheck_attempts = 1
+
+    def begin_recheck(self, total: int, attempt: int, attempts: int) -> None:
+        """Switch the dashboard to the dead-proxy recheck phase."""
+        self.recheck_active = True
+        self.recheck_total = total
+        self.recheck_done = 0
+        self.recheck_found = 0
+        self.recheck_attempt = attempt
+        self.recheck_attempts = attempts
+
+    def recheck_step(self, done: int, found: int) -> None:
+        self.recheck_done = done
+        self.recheck_found = found
+
+    def finish_recheck(self) -> None:
+        self.recheck_active = False
+
+    def markup(self):
+        return _stop_markup(self.cancel_token) if self.cancel_token else None
+
+    def record(self, result):
+        if not result.working:
+            return
+        self.live += 1
+        protocol = result.protocol.value if result.protocol else "unknown"
+        self.protocols[protocol] += 1
+        if result.is_residential:
+            self.types["residential"] += 1
+        if result.is_datacenter:
+            self.types["datacenter"] += 1
+        if result.is_rotating:
+            self.types["rotating"] += 1
+        if result.country_code:
+            self.countries[result.country_code.upper()] += 1
+
+        # Live previews never expose credentials.
+        location = flag_emoji(result.country_code) or "🌐"
+        host = result.proxy.host
+        if len(host) > 26:
+            host = host[:23] + "…"
+        address = f"{host}:{result.proxy.port}"
+        latency = result.latency_ms if result.latency_ms is not None else "?"
+        self.recent.appendleft(
+            f"{escape(address)} | {protocol.upper()} | {location} | {latency}ms"
+        )
+        if result.latency_ms is not None:
+            entries = list(self.fastest)
+            entries.append((result.latency_ms, address, location))
+            entries.sort(key=lambda item: item[0])
+            self.fastest = deque(entries[:3], maxlen=3)
+
+    def _render(self, done: int, total: int) -> str:
+        now = time.perf_counter()
+        elapsed = max(now - self.started, 0.001)
+        tick = now - self._last_tick
+        if tick >= 0.5:
+            instant = (done - self._last_done) / tick
+            self._speed = (
+                instant
+                if self._speed <= 0
+                else self._speed * 0.65 + instant * 0.35
+            )
+            self._last_tick = now
+            self._last_done = done
+        rate = self._speed
+        remaining = max(0, total - done)
+        eta = f"{remaining / rate:.0f}s" if rate > 0.5 else "…"
+        fraction = done / total if total else 1.0
+        filled = int(fraction * self._BAR_WIDTH)
+        bar = "█" * filled + "░" * (self._BAR_WIDTH - filled)
+        dead = done - self.live
+        success = (self.live / done * 100) if done else 0.0
+        top_countries = (
+            ", ".join(
+                f"{code} {count}"
+                for code, count in self.countries.most_common(3)
+            )
+            or "—"
+        )
+        fastest = "—"
+        if self.fastest:
+            milliseconds, address, location = self.fastest[0]
+            fastest = f"{milliseconds}ms  {location} {escape(address)}"
+        preview = "\n".join(self.recent) or "Waiting for the first live result…"
+        if self.recheck_active:
+            title = "🔁 <b>RECHECKING DEAD PROXIES</b>"
+            phase = (
+                f"🔁 Rechecked <b>{self.recheck_done:,} / "
+                f"{self.recheck_total:,}</b>"
+                f"   🟢 Recovered <b>{self.recheck_found:,}</b>"
+                f"   (attempt {self.recheck_attempt}/{self.recheck_attempts})\n"
+            )
+        else:
+            title = "⚡ <b>LIVE PROXY SCANNER</b>"
+            phase = (
+                f"🚀 <b>{rate:,.0f}/s</b>   ⏱ {elapsed:.0f}s   "
+                f"ETA <b>{eta}</b>\n"
+            )
+        return (
+            f"{title}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"<code>{bar}</code> <b>{fraction * 100:.1f}%</b>\n"
+            f"🔎 Checked <b>{done:,} / {total:,}</b>   ⏳ {remaining:,} left\n"
+            f"🟢 Live <b>{self.live:,}</b>   🔴 Dead <b>{dead:,}</b>"
+            f"   📈 {success:.1f}%\n"
+            f"{phase}"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🌐 HTTP {self.protocols['http']:,}   🧦 S5 "
+            f"{self.protocols['socks5']:,}   🧦 S4 {self.protocols['socks4']:,}\n"
+            f"🏠 Res {self.types['residential']:,}   🏢 DC "
+            f"{self.types['datacenter']:,}   🔄 Rot {self.types['rotating']:,}\n"
+            f"🌍 Top: {escape(top_countries)}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🏆 Fastest: <b>{fastest}</b>\n"
+            "🟢 <b>Latest live</b>\n"
+            f"<code>{preview}</code>"
+        )
+
+    async def __call__(self, done, total):
+        now = time.perf_counter()
+        if now < self.retry_at:
+            return
+        text = self._render(done, total)
+        try:
+            await self.message.edit_text(
+                text,
+                parse_mode="HTML",
+                reply_markup=self.markup(),
+            )
+        except RetryAfter as exc:
+            delay = exc.retry_after
+            seconds = delay.total_seconds() if hasattr(delay, "total_seconds") else delay
+            self.retry_at = time.perf_counter() + seconds
+        except BadRequest:
+            pass
+        except Exception:
+            pass
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -672,8 +907,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     store.touch_user(user.id, user.full_name)
-    text = await _extract_text(update, context)
-    proxies = parse_proxies(text)
+    try:
+        text = await _extract_text(update, context)
+    except ValueError as exc:
+        await update.effective_message.reply_text(str(exc))
+        return
+    proxies = await asyncio.to_thread(parse_proxies, text)
 
     if not proxies:
         # Don't spam group chats with "no proxies" — only reply in private.
@@ -687,38 +926,46 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id
     await context.bot.send_chat_action(chat_id, ChatAction.TYPING)
 
+    cancel_token = secrets.token_hex(6)
+    cancel_event = asyncio.Event()
+    _active_check_jobs[cancel_token] = _CheckJob(
+        event=cancel_event, owner_id=user.id, chat_id=chat_id
+    )
     status_msg = await update.effective_message.reply_text(
-        f"🔍 Extracted <b>{len(proxies)}</b> proxies. Checking…",
+        f"🔍 Extracted <b>{len(proxies):,}</b> proxies.\n"
+        "🚀 Launching the parallel scan — live stats stream below."
+        + (
+            "\n♻️ Failed proxies are rechecked automatically before the "
+            "final results are posted."
+            if config.RECHECK_ATTEMPTS
+            else ""
+        ),
         parse_mode=ParseMode.HTML,
+        reply_markup=_stop_markup(cancel_token),
     )
 
-    # throttle progress edits
-    last_edit = {"t": 0.0}
-
-    async def progress(done: int, total: int):
-        now = time.time()
-        if now - last_edit["t"] < 1.5 and done != total:
-            return
-        last_edit["t"] = now
-        bar_len = 12
-        filled = int(bar_len * done / total) if total else bar_len
-        bar = "█" * filled + "░" * (bar_len - filled)
-        try:
-            await status_msg.edit_text(
-                f"🔍 Checking proxies…\n<code>{bar}</code> {done}/{total}",
-                parse_mode=ParseMode.HTML,
-            )
-        except Exception:
-            pass
+    progress = LiveProgress(status_msg, cancel_token=cancel_token)
 
     started = time.perf_counter()
-    results = await check_all(proxies, progress)
+    try:
+        results = await check_all(
+            proxies, progress, cancel_event=cancel_event
+        )
+    finally:
+        _active_check_jobs.pop(cancel_token, None)
     elapsed = time.perf_counter() - started
 
     groups, working = group_and_rank(results)
-    store.record_check(user.id, len(proxies), len(working))
+    store.record_check(user.id, len(results), len(working))
 
-    summary = build_summary(len(proxies), working, elapsed)
+    stopped = cancel_event.is_set() and len(results) < len(proxies)
+    summary = build_summary(
+        len(results),
+        working,
+        elapsed,
+        stopped=stopped,
+        extracted=len(proxies),
+    )
 
     # Summary
     if working:
@@ -732,7 +979,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         result_text = _result_menu_text(result_session)
         result_markup = _result_menu_markup(result_session_id, groups)
     else:
-        result_text = f"{summary}\n\n😔 No live proxies found in that batch."
+        where = "the portion checked" if stopped else "that batch"
+        result_text = f"{summary}\n\n😔 No live proxies found in {where}."
         result_markup = None
 
     try:
@@ -763,7 +1011,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         working,
         user.full_name,
         origin_chat_id=chat_id,
-        total_checked=len(proxies),
+        total_checked=len(results),
         checked=results,
     )
 
@@ -775,12 +1023,18 @@ async def handle_result_callback(
     if query is None or not query.data:
         return
 
-    parts = query.data.split(":", 2)
-    if len(parts) != 3:
+    parts = query.data.split(":")
+    if len(parts) not in (3, 4):
         await query.answer("Invalid result action.", show_alert=True)
         return
 
-    _, session_id, action = parts
+    _, session_id, action = parts[0], parts[1], parts[2]
+    offset = 0
+    if len(parts) == 4:
+        try:
+            offset = max(0, int(parts[3]))
+        except ValueError:
+            offset = 0
     session = _get_result_session(session_id)
     if session is None:
         # Silently stop Telegram's callback spinner. Never show an expiration
@@ -831,9 +1085,18 @@ async def handle_result_callback(
             "🗂 <b>MORE PROXY CATEGORIES</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "Choose SOCKS4 or datacenter proxies below. "
-            "Each category shows its fastest 10 live proxies.",
+            "Each category shows its fastest live proxies.",
             parse_mode=ParseMode.HTML,
             reply_markup=_more_categories_markup(session_id, session.groups),
+        )
+        return
+
+    if action == "fastest":
+        await query.answer()
+        await query.edit_message_text(
+            build_fastest_message(session.working, top_n=10),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_category_markup(session_id, "fastest"),
         )
         return
 
@@ -841,12 +1104,37 @@ async def handle_result_callback(
         await query.answer("Unknown proxy category.", show_alert=True)
         return
 
+    items = session.groups.get(action, [])
     await query.answer()
     await query.edit_message_text(
-        build_category_message(action, session.groups.get(action, []), top_n=10),
+        build_category_message(action, items, top_n=10, offset=offset),
         parse_mode=ParseMode.HTML,
-        reply_markup=_category_markup(session_id),
+        reply_markup=_category_markup(session_id, action, offset, len(items)),
     )
+
+
+async def handle_check_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Stop button on the live progress message."""
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+
+    _, _, cancel_token = query.data.partition(":")
+    job = _active_check_jobs.get(cancel_token)
+    if job is None:
+        await query.answer("✅ This check already finished.")
+        return
+    if query.from_user.id != job.owner_id and not admin.is_admin(query.from_user.id):
+        await query.answer(
+            "Only the person who started this check can stop it.",
+            show_alert=True,
+        )
+        return
+
+    job.event.set()
+    await query.answer("⏹ Stopping — finishing in-flight checks…")
 
 
 # Order + human labels for the per-category .txt files sent to the admin.
